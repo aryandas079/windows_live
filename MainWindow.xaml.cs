@@ -137,6 +137,9 @@ public partial class MainWindow : Window
     private const double AlarmHoverWidth = 430.0;
     private const double ExpandedWidth = 460.0;
     private const double ExpandedHeight = 86.0;
+    private static readonly TimeSpan HoverExitGracePeriod = TimeSpan.FromMilliseconds(160);
+    private static readonly TimeSpan DockResizeDuration = TimeSpan.FromMilliseconds(120);
+    private static readonly TimeSpan DockContentFadeDuration = TimeSpan.FromMilliseconds(85);
 
     private bool _isExplicitExit = false;
     private uint _msgTaskbarCreated = 0;
@@ -523,14 +526,14 @@ public partial class MainWindow : Window
                 DismissIncomingCall(userAction: false);
             };
 
-            _autoCollapseTimer = new DispatcherTimer
+            _autoCollapseTimer = new DispatcherTimer(DispatcherPriority.Input)
             {
-                Interval = TimeSpan.FromMilliseconds(1200)
+                Interval = HoverExitGracePeriod
             };
             _autoCollapseTimer.Tick += (s, e) =>
             {
                 _autoCollapseTimer.Stop();
-                if (!_isPinned && !IslandContainer.IsMouseOver && (_activeCategory != IslandCategory.IdleClockWeather || IdleWeatherSettingsPanel.Visibility != Visibility.Visible))
+                if (CanAutoCollapse && !IsPointerOverDock)
                 {
                     CollapseDock();
                 }
@@ -675,17 +678,15 @@ public partial class MainWindow : Window
                 }
             };
 
-            _bluetoothHoverCollapseTimer = new DispatcherTimer
+            _bluetoothHoverCollapseTimer = new DispatcherTimer(DispatcherPriority.Input)
             {
-                Interval = TimeSpan.FromSeconds(2.5)
+                Interval = HoverExitGracePeriod
             };
             _bluetoothHoverCollapseTimer.Tick += (s, e) =>
             {
                 _bluetoothHoverCollapseTimer.Stop();
-                if (_isBluetoothAlertActive && _isExpanded && _activeCategory == IslandCategory.BluetoothDevice)
+                if (CanAutoCollapse && !IsPointerOverDock && _activeCategory == IslandCategory.BluetoothDevice)
                 {
-                    _isBluetoothAlertActive = false;
-                    _activeBluetoothDevice = null;
                     CollapseDock();
                 }
             };
@@ -853,10 +854,11 @@ public partial class MainWindow : Window
     private void ShowDockSmooth()
     {
         if (_appStateTracker.CurrentState == ForegroundAppState.FullScreen) return;
+        if (IslandContainer.Visibility == Visibility.Visible) return;
 
         IslandContainer.Visibility = Visibility.Visible;
         WindowHelper.EnsureTopMost(this);
-        var anim = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160));
+        var anim = new DoubleAnimation(0.0, 1.0, DockContentFadeDuration);
         IslandContainer.BeginAnimation(OpacityProperty, anim);
     }
 
@@ -1012,12 +1014,16 @@ public partial class MainWindow : Window
 
             Point windowPoint = PointFromScreen(new Point(x, y));
 
-            if (_isDragActive || (IslandContainer.Visibility == Visibility.Visible && IslandContainer.Opacity > 0.1))
+            if (IslandContainer.Visibility == Visibility.Visible)
             {
                 Point islandPoint = IslandContainer.TranslatePoint(new Point(0, 0), this);
-                // Expand hit-test boundary slightly during drag for responsive target capture
-                double hitWidth = Math.Max(IslandContainer.ActualWidth, DragHoverWidth);
-                double hitHeight = Math.Max(IslandContainer.ActualHeight, DragHoverHeight);
+                double hitWidth = IslandContainer.ActualWidth;
+                double hitHeight = IslandContainer.ActualHeight;
+                if (_isDragActive)
+                {
+                    hitWidth = Math.Max(hitWidth, DragHoverWidth);
+                    hitHeight = Math.Max(hitHeight, DragHoverHeight);
+                }
                 Rect islandRect = new Rect(islandPoint.X - (hitWidth - IslandContainer.ActualWidth) / 2.0, islandPoint.Y, hitWidth, hitHeight);
 
                 if (islandRect.Contains(windowPoint))
@@ -1073,8 +1079,9 @@ public partial class MainWindow : Window
     private void OnIslandMouseEnter(object sender, MouseEventArgs e)
     {
         _autoCollapseTimer.Stop();
+        _bluetoothHoverCollapseTimer.Stop();
 
-        if (_activeCategory == IslandCategory.LiveLyrics)
+        if (_activeCategory == IslandCategory.LiveLyrics || IsFeedbackSurfaceActive)
         {
             return;
         }
@@ -1091,7 +1098,6 @@ public partial class MainWindow : Window
             if (_isBluetoothAlertActive)
             {
                 _bluetoothAlertTimer.Stop();
-                _bluetoothHoverCollapseTimer.Stop();
                 ExpandDock(IslandCategory.BluetoothDevice);
                 return;
             }
@@ -1102,53 +1108,31 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (activeOps == 1)
+            if (activeOps == 1 || _isIncomingCallActive || _isNotificationAlertActive || _isChargingAlertActive)
             {
-                if (IsVoiceRecordingActive)
-                {
-                    ExpandDock(IslandCategory.VoiceRecording);
-                }
-                else if (IsScreenRecordingActive)
-                {
-                    ExpandDock(IslandCategory.VoiceRecording);
-                }
-                else if (IsAnyTimerActive)
-                {
-                    ExpandDock(IslandCategory.FocusTimer);
-                }
-                else if (IsMusicActive)
-                {
-                    ExpandDock(IslandCategory.MediaPlayback);
-                }
-                return;
+                ExpandDock();
             }
-        }
-        else if (_isBluetoothAlertActive && _activeCategory == IslandCategory.BluetoothDevice)
-        {
-            _bluetoothHoverCollapseTimer.Stop();
         }
     }
 
-    private void OnIslandMouseLeave(object sender, MouseEventArgs e)
+    private bool IsPointerOverDock => IslandContainer.IsMouseOver ||
+        DetachedLeftContainer.IsMouseOver || DetachedBubbleContainer.IsMouseOver;
+
+    private bool CanAutoCollapse => _isExpanded && !_isPinned && !_isDraggingSlider &&
+        !IsFeedbackSurfaceActive && _activeCategory != IslandCategory.LiveLyrics &&
+        (_activeCategory != IslandCategory.IdleClockWeather || IdleWeatherSettingsPanel.Visibility != Visibility.Visible);
+
+    private void OnIslandMouseLeave(object sender, MouseEventArgs e) => ScheduleHoverCollapse();
+
+    private void ScheduleHoverCollapse()
     {
-        if (_activeCategory == IslandCategory.LiveLyrics)
-        {
-            // Keep showing live lyrics, do not auto collapse
-            return;
-        }
+        if (!CanAutoCollapse) return;
 
-        if (_isExpanded && _activeCategory == IslandCategory.BluetoothDevice)
-        {
-            _bluetoothHoverCollapseTimer.Stop();
-            _bluetoothHoverCollapseTimer.Start();
-            return;
-        }
-
-        if (_isExpanded && !_isPinned && !_isDraggingSlider && !(_activeCategory == IslandCategory.IdleClockWeather && IdleWeatherSettingsPanel.Visibility == Visibility.Visible))
-        {
-            _autoCollapseTimer.Stop();
-            _autoCollapseTimer.Start();
-        }
+        var timer = _activeCategory == IslandCategory.BluetoothDevice
+            ? _bluetoothHoverCollapseTimer
+            : _autoCollapseTimer;
+        timer.Stop();
+        timer.Start();
     }
 
     private void OnIslandMouseDown(object sender, MouseButtonEventArgs e)
@@ -1298,7 +1282,7 @@ public partial class MainWindow : Window
 
         ExpandedContainer.Visibility = Visibility.Visible;
         ShowActiveCategoryView();
-        var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(150));
+        var fadeIn = new DoubleAnimation(0.0, 1.0, DockContentFadeDuration);
         ExpandedContainer.BeginAnimation(OpacityProperty, fadeIn);
     }
 
@@ -1340,7 +1324,7 @@ public partial class MainWindow : Window
 
         CompactView.Visibility = Visibility.Visible;
         UpdateCompactViewVisibility();
-        var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(150));
+        var fadeIn = new DoubleAnimation(0.0, 1.0, DockContentFadeDuration);
         CompactView.BeginAnimation(OpacityProperty, fadeIn);
     }
 
@@ -1354,26 +1338,25 @@ public partial class MainWindow : Window
             return;
         }
 
-        var ease = new QuinticEase { EasingMode = EasingMode.EaseOut };
-
-        var widthAnim = new DoubleAnimation
-        {
-            To = targetWidth,
-            Duration = TimeSpan.FromMilliseconds(200),
-            EasingFunction = ease
-        };
-
-        var heightAnim = new DoubleAnimation
-        {
-            To = targetHeight,
-            Duration = TimeSpan.FromMilliseconds(200),
-            EasingFunction = ease
-        };
-
-        IslandContainer.BeginAnimation(WidthProperty, widthAnim);
-        IslandContainer.BeginAnimation(HeightProperty, heightAnim);
+        AnimateIslandDimension(WidthProperty, targetWidth);
+        AnimateIslandDimension(HeightProperty, targetHeight);
 
         UpdateSplitBubbleAnimation(targetWidth);
+    }
+
+    private void AnimateIslandDimension(DependencyProperty property, double target)
+    {
+        // Activity updates can send the same target while the resize is running.
+        if ((double)IslandContainer.GetAnimationBaseValue(property) == target) return;
+
+        double current = (double)IslandContainer.GetValue(property);
+        var animation = new DoubleAnimation(current, target, DockResizeDuration)
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.Stop
+        };
+        IslandContainer.BeginAnimation(property, animation, HandoffBehavior.SnapshotAndReplace);
+        IslandContainer.SetCurrentValue(property, target);
     }
 
     private void UpdateSplitBubbleAnimation(double mainIslandTargetWidth)
@@ -4891,11 +4874,7 @@ public partial class MainWindow : Window
 
     private void DetachedLeftContainer_MouseLeave(object sender, MouseEventArgs e)
     {
-        if (_isExpanded && !_isPinned && !_isDraggingSlider && !(_activeCategory == IslandCategory.IdleClockWeather && IdleWeatherSettingsPanel.Visibility == Visibility.Visible))
-        {
-            _autoCollapseTimer.Stop();
-            _autoCollapseTimer.Start();
-        }
+        ScheduleHoverCollapse();
     }
 
     private void DetachedLeftContainer_MouseDown(object sender, MouseButtonEventArgs e)
@@ -4910,11 +4889,7 @@ public partial class MainWindow : Window
 
     private void DetachedBubbleContainer_MouseLeave(object sender, MouseEventArgs e)
     {
-        if (_isExpanded && !_isPinned && !_isDraggingSlider && !(_activeCategory == IslandCategory.IdleClockWeather && IdleWeatherSettingsPanel.Visibility == Visibility.Visible))
-        {
-            _autoCollapseTimer.Stop();
-            _autoCollapseTimer.Start();
-        }
+        ScheduleHoverCollapse();
     }
 
     private void DetachedBubbleContainer_MouseDown(object sender, MouseButtonEventArgs e)
@@ -4929,11 +4904,7 @@ public partial class MainWindow : Window
 
     private void DetachedSecondaryContainer_MouseLeave(object sender, MouseEventArgs e)
     {
-        if (_isExpanded && !_isPinned && !_isDraggingSlider && !(_activeCategory == IslandCategory.IdleClockWeather && IdleWeatherSettingsPanel.Visibility == Visibility.Visible))
-        {
-            _autoCollapseTimer.Stop();
-            _autoCollapseTimer.Start();
-        }
+        ScheduleHoverCollapse();
     }
 
     private void DetachedSecondaryContainer_MouseDown(object sender, MouseButtonEventArgs e)

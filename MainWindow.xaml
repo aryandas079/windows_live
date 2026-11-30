@@ -29,6 +29,7 @@
         <!-- Island Container -->
         <Grid x:Name="IslandContainer"
               Width="160" Height="36"
+              Background="Transparent"
               VerticalAlignment="Top"
               HorizontalAlignment="Center"
               AllowDrop="True"

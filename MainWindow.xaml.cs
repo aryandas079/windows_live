@@ -76,6 +76,17 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint pt);
+
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
 
@@ -96,7 +107,15 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _notificationAlertTimer;
     private readonly DispatcherTimer _unlockAlertTimer;
     private readonly DispatcherTimer _topMostTimer;
+    private readonly DispatcherTimer _webcamHoverTimer;
     private readonly LyricsService _lyricsService;
+    private bool _isHoverRevealed = false;
+    private bool _isDockHiding = false;
+    private int _webcamHoverConsecutiveHits = 0;
+    private DateTime? _obscuredHoverLeaveSinceUtc = null;
+    private bool IsWindowMaximizedOrFullScreen =>
+        _appStateTracker?.IsMaximizedOrFullScreen ?? false;
+    private bool CanAutoShowDock => !IsWindowMaximizedOrFullScreen || _isHoverRevealed;
     private const double ExpandedLyricsWidth = 450.0;
     private const double ExpandedLyricsHeight = 94.0;
 
@@ -250,7 +269,7 @@ public partial class MainWindow : Window
         _isChargingAlertActive ||
         _isNotificationAlertActive ||
         _isIncomingCallActive ||
-        (_isPrivacyIndicatorActive && _appStateTracker?.CurrentState != ForegroundAppState.FullScreen);
+        (_isPrivacyIndicatorActive && CanAutoShowDock);
 
     private bool HasActiveAlert =>
         _isWifiAlertActive ||
@@ -264,7 +283,7 @@ public partial class MainWindow : Window
         _isDndAlertActive ||
         _isNightModeAlertActive ||
         _isChargingAlertActive ||
-        (_isPrivacyIndicatorActive && _appStateTracker?.CurrentState != ForegroundAppState.FullScreen);
+        (_isPrivacyIndicatorActive && CanAutoShowDock);
 
     private bool _isCameraActive = false;
     private bool _isMicrophoneActive = false;
@@ -752,6 +771,12 @@ public partial class MainWindow : Window
             };
             _topMostTimer.Start();
 
+            _webcamHoverTimer = new DispatcherTimer(DispatcherPriority.Input)
+            {
+                Interval = TimeSpan.FromMilliseconds(40)
+            };
+            _webcamHoverTimer.Tick += (s, e) => EvaluateWebcamHoverVisibility();
+
             Deactivated += (s, e) =>
             {
                 WindowHelper.EnsureTopMost(this);
@@ -797,32 +822,174 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
-            switch (state)
-            {
-                case ForegroundAppState.FullScreen:
-                    // In FullScreen mode in an app, the notch must disappear completely
-                    TopEdgeHotspot.Visibility = Visibility.Collapsed;
-                    HideDockImmediate();
-                    break;
+            TopEdgeHotspot.Visibility = Visibility.Collapsed;
 
-                default:
-                    // In all other cases (normal windowed, maximized app, desktop), the notch MUST appear!
-                    TopEdgeHotspot.Visibility = Visibility.Collapsed;
-                    ShowDockSmooth();
-                    break;
+            if (state is ForegroundAppState.Maximized or ForegroundAppState.FullScreen)
+            {
+                _webcamHoverTimer.Start();
+                if (IsCursorCurrentlyInWebcamHoverRegion() || (_isHoverRevealed && IsHoverRevealLocked()))
+                {
+                    _isHoverRevealed = true;
+                    _obscuredHoverLeaveSinceUtc = null;
+                    ShowDockCore();
+                }
+                else
+                {
+                    _isHoverRevealed = false;
+                    _webcamHoverConsecutiveHits = 0;
+                    _obscuredHoverLeaveSinceUtc = null;
+                    if (state == ForegroundAppState.FullScreen)
+                    {
+                        HideDockImmediate();
+                    }
+                    else
+                    {
+                        HideDockSmooth();
+                    }
+                }
+            }
+            else
+            {
+                _webcamHoverTimer.Stop();
+                _isHoverRevealed = false;
+                _webcamHoverConsecutiveHits = 0;
+                _obscuredHoverLeaveSinceUtc = null;
+                ShowDockSmooth();
             }
         });
     }
 
     private void TopEdgeHotspot_MouseEnter(object sender, MouseEventArgs e)
     {
-        if (_appStateTracker.CurrentState == ForegroundAppState.FullScreen) return;
-        ShowDockSmooth();
-        WindowHelper.EnsureTopMost(this);
+        _isHoverRevealed = true;
+        _obscuredHoverLeaveSinceUtc = null;
+        ShowDockCore();
+    }
+
+    private bool TryGetCursorWindowPoint(out Point windowPoint)
+    {
+        windowPoint = default;
+        if (!GetCursorPos(out NativePoint pt)) return false;
+
+        try
+        {
+            if (PresentationSource.FromVisual(this) == null) return false;
+            windowPoint = PointFromScreen(new Point(pt.X, pt.Y));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool IsInWebcamHoverZone(Point winPt)
+    {
+        double centerX = Width / 2.0;
+        double halfHoverWidth = Math.Max(110.0, CurrentCompactWidth / 2.0 + 16.0);
+        return winPt.X >= (centerX - halfHoverWidth) &&
+               winPt.X <= (centerX + halfHoverWidth) &&
+               winPt.Y >= -2.0 &&
+               winPt.Y <= CompactHeight;
+    }
+
+    private bool IsCursorCurrentlyInWebcamHoverRegion()
+    {
+        return TryGetCursorWindowPoint(out Point winPt) && IsInWebcamHoverZone(winPt);
+    }
+
+    private bool IsCursorOverVisibleDock(Point winPt)
+    {
+        if (IsPointerOverDock) return true;
+        if (IslandContainer.Visibility != Visibility.Visible) return false;
+
+        double actualW = IslandContainer.ActualWidth > 0 ? IslandContainer.ActualWidth : IslandContainer.Width;
+        double actualH = IslandContainer.ActualHeight > 0 ? IslandContainer.ActualHeight : IslandContainer.Height;
+        if (actualW <= 0 || actualH <= 0) return false;
+
+        Point islandOrigin = IslandContainer.TranslatePoint(new Point(0, 0), this);
+        Rect islandBounds = new Rect(
+            islandOrigin.X - 6.0,
+            Math.Min(0.0, islandOrigin.Y - 2.0),
+            actualW + 12.0,
+            actualH + 8.0);
+        return islandBounds.Contains(winPt);
+    }
+
+    private bool IsHoverRevealLocked() =>
+        _isPinned ||
+        _isDraggingSlider ||
+        IsFeedbackSurfaceActive ||
+        _activeCategory == IslandCategory.LiveLyrics ||
+        (_activeCategory == IslandCategory.IdleClockWeather && IdleWeatherSettingsPanel.Visibility == Visibility.Visible);
+
+    private void EvaluateWebcamHoverVisibility()
+    {
+        if (!IsWindowMaximizedOrFullScreen)
+        {
+            _webcamHoverTimer.Stop();
+            _isHoverRevealed = false;
+            _webcamHoverConsecutiveHits = 0;
+            _obscuredHoverLeaveSinceUtc = null;
+            return;
+        }
+
+        if (!TryGetCursorWindowPoint(out Point winPt)) return;
+
+        bool inWebcamZone = IsInWebcamHoverZone(winPt);
+        bool overDock = IsCursorOverVisibleDock(winPt);
+
+        if (!_isHoverRevealed)
+        {
+            if (inWebcamZone)
+            {
+                _webcamHoverConsecutiveHits++;
+                if (_isDockHiding || _webcamHoverConsecutiveHits >= 2)
+                {
+                    _webcamHoverConsecutiveHits = 0;
+                    _isHoverRevealed = true;
+                    _obscuredHoverLeaveSinceUtc = null;
+                    ShowDockCore();
+                }
+            }
+            else
+            {
+                _webcamHoverConsecutiveHits = 0;
+            }
+            return;
+        }
+
+        if (inWebcamZone || overDock || IsHoverRevealLocked())
+        {
+            _obscuredHoverLeaveSinceUtc = null;
+            if (_isDockHiding || IslandContainer.Visibility != Visibility.Visible)
+            {
+                ShowDockCore();
+            }
+        }
+        else
+        {
+            _webcamHoverConsecutiveHits = 0;
+            if (_obscuredHoverLeaveSinceUtc == null)
+            {
+                _obscuredHoverLeaveSinceUtc = DateTime.UtcNow;
+            }
+            else if ((DateTime.UtcNow - _obscuredHoverLeaveSinceUtc.Value) >= HoverExitGracePeriod)
+            {
+                _isHoverRevealed = false;
+                _obscuredHoverLeaveSinceUtc = null;
+                HideDockSmooth();
+            }
+        }
     }
 
     private void HideDockImmediate()
     {
+        _isDockHiding = false;
+        _isHoverRevealed = false;
+        _webcamHoverConsecutiveHits = 0;
+        _obscuredHoverLeaveSinceUtc = null;
+
         if (_isExpanded)
         {
             CollapseDock();
@@ -845,20 +1012,75 @@ public partial class MainWindow : Window
 
     private void HideDockSmooth()
     {
-        if (_appStateTracker.CurrentState == ForegroundAppState.FullScreen)
+        if (!IsWindowMaximizedOrFullScreen) return;
+
+        if (_isExpanded)
         {
-            HideDockImmediate();
+            CollapseDock();
         }
+
+        TopEdgeHotspot.Visibility = Visibility.Collapsed;
+
+        if (IslandContainer.Visibility != Visibility.Visible)
+        {
+            _isDockHiding = false;
+            return;
+        }
+
+        if (_isDockHiding) return;
+        _isDockHiding = true;
+
+        DetachedBubbleContainer.BeginAnimation(OpacityProperty, null);
+        DetachedBubbleContainer.Opacity = 0.0;
+        DetachedBubbleContainer.Visibility = Visibility.Collapsed;
+
+        DetachedLeftContainer.BeginAnimation(OpacityProperty, null);
+        DetachedLeftContainer.Opacity = 0.0;
+        DetachedLeftContainer.Visibility = Visibility.Collapsed;
+
+        double startOpacity = IslandContainer.Opacity;
+        var fadeOut = new DoubleAnimation(startOpacity, 0.0, TimeSpan.FromMilliseconds(120))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        fadeOut.Completed += (s, e) =>
+        {
+            if (!_isDockHiding) return;
+            _isDockHiding = false;
+            IslandContainer.BeginAnimation(OpacityProperty, null);
+            IslandContainer.Opacity = 0.0;
+            IslandContainer.Visibility = Visibility.Collapsed;
+        };
+        IslandContainer.BeginAnimation(OpacityProperty, fadeOut);
     }
 
     private void ShowDockSmooth()
     {
-        if (_appStateTracker.CurrentState == ForegroundAppState.FullScreen) return;
-        if (IslandContainer.Visibility == Visibility.Visible) return;
+        if (!CanAutoShowDock) return;
+        ShowDockCore();
+    }
 
+    private void ShowDockCore()
+    {
+        bool alreadyFullyVisible = !_isDockHiding &&
+                                   IslandContainer.Visibility == Visibility.Visible &&
+                                   IslandContainer.Opacity >= 0.99;
+        if (alreadyFullyVisible) return;
+
+        _isDockHiding = false;
+        TopEdgeHotspot.Visibility = Visibility.Collapsed;
+
+        double startOpacity = IslandContainer.Visibility == Visibility.Visible ? IslandContainer.Opacity : 0.0;
+        IslandContainer.BeginAnimation(OpacityProperty, null);
+        IslandContainer.Opacity = startOpacity;
         IslandContainer.Visibility = Visibility.Visible;
+        UpdateCompactViewVisibility();
         WindowHelper.EnsureTopMost(this);
-        var anim = new DoubleAnimation(0.0, 1.0, DockContentFadeDuration);
+
+        var anim = new DoubleAnimation(startOpacity, 1.0, DockContentFadeDuration)
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
         IslandContainer.BeginAnimation(OpacityProperty, anim);
     }
 
@@ -939,6 +1161,7 @@ public partial class MainWindow : Window
 
         var helper = new WindowInteropHelper(this);
         _appStateTracker.SetDockHwnd(helper.Handle);
+        _appStateTracker.CheckNow();
 
         var source = HwndSource.FromHwnd(helper.Handle);
         source?.AddHook(WndProc);
@@ -972,11 +1195,28 @@ public partial class MainWindow : Window
         }
         catch { }
 
-        // Trigger unlock animation on initial launch
+        // Trigger unlock animation on initial launch (if not obscured by maximized/fullscreen window)
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            TriggerUnlockAnimation();
+            if (CanAutoShowDock)
+            {
+                TriggerUnlockAnimation();
+            }
         }), System.Windows.Threading.DispatcherPriority.Background);
+
+        if (IsWindowMaximizedOrFullScreen)
+        {
+            _webcamHoverTimer.Start();
+            if (IsCursorCurrentlyInWebcamHoverRegion())
+            {
+                _isHoverRevealed = true;
+                ShowDockCore();
+            }
+            else
+            {
+                HideDockImmediate();
+            }
+        }
 
         App.Log("MainWindow OnLoaded finished");
     }
@@ -1014,7 +1254,7 @@ public partial class MainWindow : Window
 
             Point windowPoint = PointFromScreen(new Point(x, y));
 
-            if (IslandContainer.Visibility == Visibility.Visible)
+            if (IslandContainer.Visibility == Visibility.Visible && !_isDockHiding)
             {
                 Point islandPoint = IslandContainer.TranslatePoint(new Point(0, 0), this);
                 double hitWidth = IslandContainer.ActualWidth;
@@ -1193,6 +1433,7 @@ public partial class MainWindow : Window
     private void ExpandDock(IslandCategory? preferredCategory = null)
     {
         if (IsFeedbackSurfaceActive) return;
+        if (!CanAutoShowDock) return;
         if (_isExpanded) return;
 
         _isExpanded = true;
@@ -4585,6 +4826,7 @@ public partial class MainWindow : Window
         ExpandedContainer.Opacity = 0.0;
         ExpandedContainer.Visibility = Visibility.Collapsed;
         if (HasActiveContent &&
+            CanAutoShowDock &&
             (IslandContainer.Visibility != Visibility.Visible || IslandContainer.Opacity < 0.99))
         {
             ShowDockSmooth();
@@ -5117,8 +5359,8 @@ public partial class MainWindow : Window
         {
             if (isCameraInUse || isMicInUse)
             {
-                // In FullScreen mode, privacy indicator and dock must not appear
-                if (_appStateTracker.CurrentState != ForegroundAppState.FullScreen)
+                // In Maximized/FullScreen mode, only show privacy dots if dock is allowed to auto-show or hover-revealed
+                if (CanAutoShowDock)
                 {
                     ShowDockSmooth();
                     WindowHelper.EnsureTopMost(this);

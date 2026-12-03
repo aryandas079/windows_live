@@ -19,8 +19,9 @@
     <Grid x:Name="RootGrid" Background="Transparent" VerticalAlignment="Top" HorizontalAlignment="Center">
         <!-- Top Edge Hover Zone for Maximized & Fullscreen Apps -->
         <Border x:Name="TopEdgeHotspot"
-                Height="12"
-                Width="340"
+                Height="28"
+                Width="240"
+                Visibility="Collapsed"
                 VerticalAlignment="Top"
                 HorizontalAlignment="Center"
                 Background="#01000000"

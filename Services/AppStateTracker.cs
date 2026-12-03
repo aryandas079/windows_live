@@ -17,6 +17,7 @@ public class AppStateTracker
     public event Action<ForegroundAppState>? StateChanged;
 
     public ForegroundAppState CurrentState { get; private set; } = ForegroundAppState.Normal;
+    public bool IsMaximizedOrFullScreen => CurrentState is ForegroundAppState.Maximized or ForegroundAppState.FullScreen;
 
     private readonly DispatcherTimer _pollTimer;
     private IntPtr _dockHwnd = IntPtr.Zero;
@@ -36,6 +37,11 @@ public class AppStateTracker
         _dockHwnd = hwnd;
     }
 
+    public void CheckNow()
+    {
+        CheckForegroundWindow();
+    }
+
     private void CheckForegroundWindow()
     {
         try
@@ -43,7 +49,13 @@ public class AppStateTracker
             IntPtr fg = GetForegroundWindow();
             if (fg == IntPtr.Zero || fg == _dockHwnd)
             {
-                // If the dock itself or no window has focus, do not change state
+                // If the dock itself or no window has focus, preserve current state
+                return;
+            }
+
+            if (!IsWindowVisible(fg))
+            {
+                SetState(ForegroundAppState.Normal);
                 return;
             }
 
@@ -52,7 +64,8 @@ public class AppStateTracker
             string cls = sb.ToString();
 
             // Desktop / shell windows: always Normal (notch must appear)
-            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd")
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
+                cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow")
             {
                 SetState(ForegroundAppState.Normal);
                 return;
@@ -60,6 +73,17 @@ public class AppStateTracker
 
             // Check monitor containing the foreground window
             IntPtr hMonitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if (_dockHwnd != IntPtr.Zero)
+            {
+                IntPtr dockMonitor = MonitorFromWindow(_dockHwnd, MONITOR_DEFAULTTONEAREST);
+                if (dockMonitor != IntPtr.Zero && hMonitor != dockMonitor)
+                {
+                    // Window is on a different monitor and does not cover the primary notch
+                    SetState(ForegroundAppState.Normal);
+                    return;
+                }
+            }
+
             MONITORINFO mi = new MONITORINFO();
             mi.cbSize = Marshal.SizeOf(mi);
             if (!GetMonitorInfo(hMonitor, ref mi))
@@ -68,11 +92,22 @@ public class AppStateTracker
                 return;
             }
 
-            RECT winRect;
-            GetWindowRect(fg, out winRect);
+            WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+            wp.length = Marshal.SizeOf(wp);
+            if (GetWindowPlacement(fg, ref wp) && wp.showCmd == SW_SHOWMINIMIZED)
+            {
+                SetState(ForegroundAppState.Normal);
+                return;
+            }
 
-            // An app in full-screen mode covers the entire monitor, including the taskbar.
-            // (with a small 4px tolerance for DWM / border margins)
+            RECT winRect;
+            if (!GetWindowRect(fg, out winRect))
+            {
+                SetState(ForegroundAppState.Normal);
+                return;
+            }
+
+            // 1. Check FullScreen: window covers the entire monitor (including taskbar / borderless)
             bool coversEntireMonitor = (winRect.Left <= mi.rcMonitor.Left + 4 &&
                                         winRect.Top <= mi.rcMonitor.Top + 4 &&
                                         winRect.Right >= mi.rcMonitor.Right - 4 &&
@@ -80,13 +115,6 @@ public class AppStateTracker
 
             if (coversEntireMonitor)
             {
-                // Check whether it's truly full screen or just maximized:
-                // When an app is MAXIMIZED:
-                // - The taskbar is still visible (rcWork is smaller than rcMonitor)
-                // - The window has WS_CAPTION (title bar)
-                // When an app is FULL SCREEN (YouTube, Netflix, games, VLC, F11):
-                // - It covers the taskbar completely
-                // - It removes the standard WS_CAPTION titlebar
                 long style = GetWindowLongAuto(fg, GWL_STYLE).ToInt64();
                 bool hasStandardCaption = (style & WS_CAPTION) == WS_CAPTION && (style & WS_THICKFRAME) == WS_THICKFRAME;
 
@@ -102,7 +130,28 @@ public class AppStateTracker
                 }
             }
 
-            // In all other cases (normal windowed, maximized app, etc.):
+            // 2. Check Maximized: showCmd is SW_SHOWMAXIMIZED or window spans the full work area
+            bool isMaximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+            if (!isMaximized)
+            {
+                int workW = mi.rcWork.Right - mi.rcWork.Left;
+                int workH = mi.rcWork.Bottom - mi.rcWork.Top;
+                int winW = winRect.Right - winRect.Left;
+                int winH = winRect.Bottom - winRect.Top;
+
+                if (Math.Abs(winW - workW) <= 24 && Math.Abs(winH - workH) <= 24 &&
+                    Math.Abs(winRect.Left - mi.rcWork.Left) <= 16 && Math.Abs(winRect.Top - mi.rcWork.Top) <= 16)
+                {
+                    isMaximized = true;
+                }
+            }
+
+            if (isMaximized)
+            {
+                SetState(ForegroundAppState.Maximized);
+                return;
+            }
+
             SetState(ForegroundAppState.Normal);
         }
         catch
@@ -136,9 +185,15 @@ public class AppStateTracker
     private const int GWL_STYLE = -16;
     private const long WS_CAPTION = 0x00C00000L;
     private const long WS_THICKFRAME = 0x00040000L;
+    private const int SW_SHOWMINIMIZED = 2;
+    private const int SW_SHOWMAXIMIZED = 3;
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
     private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);

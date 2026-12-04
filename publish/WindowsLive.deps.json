@@ -10,21 +10,21 @@
         "dependencies": {
           "System.Management": "9.0.2",
           "WPF-UI": "4.3.0",
-          "runtimepack.Microsoft.Windows.SDK.NET.Ref": "10.0.22621.57"
+          "runtimepack.Microsoft.Windows.SDK.NET.Ref": "10.0.22621.87"
         },
         "runtime": {
           "WindowsLive.dll": {}
         }
       },
-      "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.22621.57": {
+      "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.22621.87": {
         "runtime": {
           "Microsoft.Windows.SDK.NET.dll": {
-            "assemblyVersion": "10.0.22621.38",
-            "fileVersion": "10.0.22621.55"
+            "assemblyVersion": "10.0.22621.86",
+            "fileVersion": "10.0.22621.86"
           },
           "WinRT.Runtime.dll": {
-            "assemblyVersion": "2.2.0.0",
-            "fileVersion": "2.2.0.48161"
+            "assemblyVersion": "2.3.1.0",
+            "fileVersion": "2.3.1.54291"
           }
         }
       },
@@ -32,7 +32,8 @@
         "runtime": {
           "lib/net9.0/System.Management.dll": {
             "assemblyVersion": "9.0.0.2",
-            "fileVersion": "9.0.225.6610"
+            "fileVersion": "9.0.225.6610",
+            "localPath": "System.Management.dll"
           }
         },
         "runtimeTargets": {
@@ -40,7 +41,8 @@
             "rid": "win",
             "assetType": "runtime",
             "assemblyVersion": "9.0.0.2",
-            "fileVersion": "9.0.225.6610"
+            "fileVersion": "9.0.225.6610",
+            "localPath": "runtimes/win/lib/net9.0/System.Management.dll"
           }
         }
       },
@@ -51,7 +53,8 @@
         "runtime": {
           "lib/net10.0-windows7.0/Wpf.Ui.dll": {
             "assemblyVersion": "4.3.0.0",
-            "fileVersion": "4.3.0.0"
+            "fileVersion": "4.3.0.0",
+            "localPath": "Wpf.Ui.dll"
           }
         }
       },
@@ -59,7 +62,8 @@
         "runtime": {
           "lib/net10.0/Wpf.Ui.Abstractions.dll": {
             "assemblyVersion": "4.3.0.0",
-            "fileVersion": "4.3.0.0"
+            "fileVersion": "4.3.0.0",
+            "localPath": "Wpf.Ui.Abstractions.dll"
           }
         }
       }
@@ -71,7 +75,7 @@
       "serviceable": false,
       "sha512": ""
     },
-    "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.22621.57": {
+    "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.22621.87": {
       "type": "runtimepack",
       "serviceable": false,
       "sha512": ""

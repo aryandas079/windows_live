@@ -822,6 +822,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
+            App.Log($"ForegroundAppState changed: {state}");
             TopEdgeHotspot.Visibility = Visibility.Collapsed;
 
             if (state is ForegroundAppState.Maximized or ForegroundAppState.FullScreen)
@@ -886,11 +887,11 @@ public partial class MainWindow : Window
     private bool IsInWebcamHoverZone(Point winPt)
     {
         double centerX = Width / 2.0;
-        double halfHoverWidth = Math.Max(110.0, CurrentCompactWidth / 2.0 + 16.0);
+        double halfHoverWidth = Math.Max(95.0, CurrentCompactWidth / 2.0 + 8.0);
         return winPt.X >= (centerX - halfHoverWidth) &&
                winPt.X <= (centerX + halfHoverWidth) &&
                winPt.Y >= -2.0 &&
-               winPt.Y <= CompactHeight;
+               winPt.Y <= 22.0;
     }
 
     private bool IsCursorCurrentlyInWebcamHoverRegion()
@@ -3375,11 +3376,12 @@ public partial class MainWindow : Window
         App.Log("Waking from sleep / power resume: refreshing layout, window position and services");
         PositionWindow();
         WindowHelper.EnsureTopMost(this);
+        _appStateTracker.CheckNow();
         UpdateClock();
         OnPowerStatusChanged();
         UpdateNightModePillVisibility();
         UpdateCompactViewVisibility();
-        if (IslandContainer.Visibility != Visibility.Visible || IslandContainer.Opacity < 0.1)
+        if (CanAutoShowDock && (IslandContainer.Visibility != Visibility.Visible || IslandContainer.Opacity < 0.1))
         {
             ShowDockSmooth();
         }

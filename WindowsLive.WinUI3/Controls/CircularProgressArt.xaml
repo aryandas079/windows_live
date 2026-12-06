@@ -1,0 +1,34 @@
+<UserControl x:Class="WindowsLive.Controls.CircularProgressArt"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Width="26" Height="26">
+    <Grid>
+        <Path x:Name="ProgressArcPath"
+              Stroke="{x:Bind AccentBrush, Mode=OneWay}"
+              StrokeThickness="2.2"
+              StrokeStartLineCap="Round"
+              StrokeEndLineCap="Round"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              Visibility="Collapsed" />
+
+        <Border Width="24" Height="24"
+                CornerRadius="6"
+                BorderBrush="{ThemeResource SurfaceBorderBrush}"
+                BorderThickness="0.5"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center">
+            <Grid>
+                <Ellipse x:Name="DefaultOrb" Fill="{x:Bind AccentBrush, Mode=OneWay}" />
+                <Image x:Name="AlbumArtImage" Stretch="UniformToFill" Visibility="Collapsed" />
+                <FontIcon x:Name="MusicSymbol"
+                          Glyph="&#xE8D6;"
+                          FontSize="11"
+                          Foreground="{ThemeResource PlayButtonForegroundBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center"
+                          Visibility="Visible" />
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

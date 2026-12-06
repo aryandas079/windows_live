@@ -52,7 +52,7 @@ public class WeatherService
     };
 
     private readonly string _settingsFilePath;
-    private bool _isFetching = false;
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
 
     static WeatherService()
     {
@@ -80,10 +80,11 @@ public class WeatherService
         _refreshTimer.Tick += async (s, e) => await RefreshWeatherAsync();
     }
 
-    public void Start()
+    public void Start(bool refreshImmediately = true)
     {
         App.Log("WeatherService started.");
         _refreshTimer.Start();
+        if (!refreshImmediately) return;
 
         Task.Run(async () =>
         {
@@ -232,21 +233,30 @@ public class WeatherService
 
     public async Task<bool> ToggleUnitAsync()
     {
-        Settings.UseCelsius = !Settings.UseCelsius;
-        SaveSettings();
+        SetUnit(!Settings.UseCelsius);
         return await RefreshWeatherAsync();
+    }
+
+    public void SetUnit(bool useCelsius)
+    {
+        Settings.UseCelsius = useCelsius;
+        SaveSettings();
     }
 
     public async Task<bool> RefreshWeatherAsync()
     {
-        if (_isFetching) return false;
-        if (Settings.Latitude == 0 && Settings.Longitude == 0) return false;
-
-        _isFetching = true;
+        // Queue a refresh when location/unit changes during an existing request.
+        await _refreshGate.WaitAsync();
         try
         {
-            string unitParam = Settings.UseCelsius ? "" : "&temperature_unit=fahrenheit";
-            string url = $"https://api.open-meteo.com/v1/forecast?latitude={Settings.Latitude}&longitude={Settings.Longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto{unitParam}";
+            if (Settings.Latitude == 0 && Settings.Longitude == 0) return false;
+            var city = Settings.City;
+            var country = Settings.Country;
+            var latitude = Settings.Latitude;
+            var longitude = Settings.Longitude;
+            var useCelsius = Settings.UseCelsius;
+            string unitParam = useCelsius ? "" : "&temperature_unit=fahrenheit";
+            string url = FormattableString.Invariant($"https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto{unitParam}");
 
             using var resp = await _httpClient.GetAsync(url);
             if (!resp.IsSuccessStatusCode) return false;
@@ -283,12 +293,12 @@ public class WeatherService
 
             var info = new WeatherInfo
             {
-                CityName = Settings.City,
-                Country = Settings.Country,
-                Latitude = Settings.Latitude,
-                Longitude = Settings.Longitude,
+                CityName = city,
+                Country = country,
+                Latitude = latitude,
+                Longitude = longitude,
                 Temperature = Math.Round(temp, 0),
-                Unit = Settings.UseCelsius ? "°C" : "°F",
+                Unit = useCelsius ? "°C" : "°F",
                 ApparentTemperature = Math.Round(appTemp, 0),
                 Humidity = hum,
                 WindSpeed = wind,
@@ -301,6 +311,8 @@ public class WeatherService
                 LastUpdated = DateTime.Now
             };
 
+            if (Settings.City != city || Settings.Latitude != latitude || Settings.Longitude != longitude ||
+                Settings.UseCelsius != useCelsius) return false;
             CurrentWeather = info;
             App.Log($"WeatherService updated: {info.CityName} {info.Temperature}{info.Unit} {info.ConditionText}");
 
@@ -314,7 +326,7 @@ public class WeatherService
         }
         finally
         {
-            _isFetching = false;
+            _refreshGate.Release();
         }
     }
 

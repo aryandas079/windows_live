@@ -1,0 +1,364 @@
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Threading;
+using WindowsLive.Controls;
+using WindowsLive.Models;
+using WindowsLive.Services;
+
+namespace WindowsLive { public partial class App { public static void Log(string message) { if (message.StartsWith("Popup sizing:")) Console.WriteLine(message); } } }
+
+namespace WindowsLive.SettingsChecks
+{
+sealed class WeatherHandler : HttpMessageHandler
+{
+    public static int Requests;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Requests++;
+        string json = request.RequestUri!.Host.Contains("geocoding")
+            ? """{"results":[{"name":"London","country":"UK","latitude":51.5,"longitude":-0.1}]}"""
+            : request.RequestUri.Host.Contains("ip-api")
+                ? """{"status":"success","city":"Auto City","country":"Test","lat":12,"lon":34}"""
+                : JsonSerializer.Serialize(new { current = new { temperature_2m = request.RequestUri.Query.Contains("fahrenheit") ? 68 : 20, weather_code = 0, is_day = 1 } });
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+    }
+}
+
+static class Program
+{
+    const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+    static MainWindow window = null!;
+    static SettingsService service = null!;
+    static int checks, events;
+    static T Get<T>(string name) => (T)typeof(MainWindow).GetField(name, Flags)!.GetValue(window)!;
+    static void Set(string name, object value) => typeof(MainWindow).GetField(name, Flags)!.SetValue(window, value);
+    static object? Call(string name, params object?[] args) => typeof(MainWindow).GetMethod(name, Flags)!.Invoke(window, args);
+    static bool Visible(string name) => Get<UIElement>(name).Visibility == Visibility.Visible;
+    static void Check(bool condition, string name)
+    {
+        if (!condition) throw new Exception(name);
+        Console.WriteLine("PASS: " + name); checks++;
+    }
+    static void Pump(int milliseconds)
+    {
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(milliseconds) };
+        timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+        timer.Start(); Dispatcher.PushFrame(frame);
+    }
+    static void Save(Action<IslandSettings> update)
+    {
+        var settings = SharedSettingsStore.Load(); update(settings);
+        int before = events;
+        Check(SharedSettingsStore.Save(settings), "Settings save succeeds");
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (events == before && DateTime.UtcNow < until) Pump(25);
+        Check(events > before, "Saved change reaches the actual notch window");
+        Pump(180);
+    }
+    static void StopTimers(object owner)
+    {
+        foreach (var field in owner.GetType().GetFields(Flags))
+            if (field.GetValue(owner) is DispatcherTimer timer) timer.Stop();
+    }
+    static void Expand(IslandCategory category, bool hover = false) => Call("ExpandDock", category, hover);
+    static void Collapse() => Call("CollapseDock");
+    static void Refresh() => Call("UpdateCompactViewVisibility");
+    static void Layout()
+    {
+        Pump(180);
+        var root = Get<FrameworkElement>("RootGrid");
+        root.Measure(new Size(window.Width, window.Height));
+        root.Arrange(new Rect(0,0,window.Width,window.Height));
+        root.UpdateLayout();
+    }
+    static void Notify(string message, string title = "Notice")
+    {
+        Call("OnNotificationReceived", new IslandNotification { AppName="Test",Title=title,Message=message });
+        Get<DispatcherTimer>("_notificationAlertTimer").Stop();
+        Layout();
+    }
+    static void Capture(string name)
+    {
+        var root = Get<FrameworkElement>("RootGrid");
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)window.Width,(int)window.Height,96,96,PixelFormats.Pbgra32);
+        bitmap.Render(root);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        string path = System.IO.Path.Combine(AppContext.BaseDirectory,name + ".png");
+        using var output = System.IO.File.Create(path);
+        encoder.Save(output);
+        Console.WriteLine("Preview: " + path);
+    }
+
+    [STAThread]
+    static int Main()
+    {
+        try
+        {
+            var app = new App(); app.InitializeComponent();
+            var settings = new IslandSettings { LaunchOnStartup = false, HideInMaximizedOrFullScreen = false };
+            SharedSettingsStore.Save(settings);
+            window = new MainWindow();
+            // Keep the production settings watcher; freeze all unrelated timers.
+            StopTimers(window);
+            foreach (var field in typeof(MainWindow).GetFields(Flags))
+            {
+                var value = field.GetValue(window);
+                if (value != null && value is not SettingsService && value.GetType().Namespace == "WindowsLive.Services")
+                    StopTimers(value);
+            }
+            service = Get<SettingsService>("_settingsService");
+            service.SettingsChanged += _ => events++;
+            Call("ApplyUserSettings", service.Current, false);
+
+            Call("TriggerUnlockAnimation");
+            Call("TriggerLockAnimation");
+            Call("ShowNightModeAnimation", true);
+            Call("ShowDndAnimation", FocusAssistState.PriorityOnly);
+            Call("ShowSilentRingAnimation", true);
+            Layout();
+            var compactView = Get<System.Windows.Controls.Grid>("CompactView");
+            Check(!compactView.Children.OfType<UIElement>().Any(view => view.Visibility == Visibility.Visible),
+                "A fresh default notch has no visible module content or unsolicited system alerts");
+            Save(s => s.EnableSystemStatus = true);
+            Call("ShowDndAnimation", FocusAssistState.PriorityOnly);
+            Check(Visible("CompactDndView"), "Opting into system status shows its alerts");
+            Save(s => s.EnableSystemStatus = false);
+            Check(!Visible("CompactDndView"), "Turning off system status clears the current alert immediately");
+
+            Save(s => { s.IsNotchAttachedMode = false; s.CompactWidth = 212; s.CompactHeight = 42; s.CornerRadius = 21; s.ShowShadow = false; });
+            Check(window.Top == 8 && !Get<DynamicIslandNotch>("IslandNotch").IsNotchMode, "Floating mode changes actual geometry and position");
+            Check(Get<FrameworkElement>("IslandContainer").Width == 212 && Get<FrameworkElement>("IslandContainer").Height == 42, "Width and height resize the actual surface");
+            Check(Get<FrameworkElement>("CompactView").Height == 42, "Compact content follows the height setting");
+            Check(Get<DynamicIslandNotch>("IslandNotch").CornerRadius == 21 && !Visible("IslandShadow"), "Corner radius and ambient shadow apply");
+            Save(s => { s.IsNotchAttachedMode = true; s.ShowShadow = true; });
+            Check(window.Top == 0 && Get<DynamicIslandNotch>("IslandNotch").IsNotchMode && Visible("IslandShadow"), "Attached mode and shadow restore");
+
+            Save(s => { s.UseSystemAccent = false; s.CustomAccentHex = "#FB923C"; s.EnableWeatherAndClock = true; s.WeatherCity = "London"; s.WeatherUseCelsius = false; });
+            Check(((SolidColorBrush)app.Resources["AccentColorBrush"]).Color == Color.FromRgb(251,146,60), "Custom accent reaches live notch resources");
+            Check(Visible("CompactClockView"), "Idle clock/weather module is visible when enabled");
+            Layout();
+            var island = Get<FrameworkElement>("IslandContainer");
+            var clock = Get<FrameworkElement>("CompactClockView");
+            Point clockPosition = clock.TranslatePoint(new Point(0,0), island);
+            Check(clockPosition.X >= 20 && island.ActualWidth - clockPosition.X - clock.ActualWidth >= 20 && clockPosition.Y >= 5,
+                "The compact clock has side and top padding when its module is turned on");
+            var weather = Get<WeatherService>("_weatherService");
+            Check(weather.CurrentWeather?.CityName == "London" && weather.CurrentWeather.Unit == "°F", "City and Fahrenheit reach the real weather service");
+            Check(Get<System.Windows.Controls.TextBlock>("CompactDateText").Text == "68°F", "Compact notch displays the synced temperature and unit");
+            int requests = WeatherHandler.Requests;
+            Save(s => s.CompactWidth = 213);
+            Check(WeatherHandler.Requests == requests, "Unrelated controls do not refetch weather");
+            Save(s => s.WeatherRefreshRequest++);
+            Check(WeatherHandler.Requests > requests, "Save & Sync refreshes even an unchanged location");
+            Save(s => { s.WeatherCity = ""; s.WeatherUseCelsius = true; });
+            Check(weather.CurrentWeather?.CityName == "Auto City" && weather.CurrentWeather.Unit == "°C", "Auto location and Celsius sync");
+            weather.Settings.City = "Cached fallback";
+            Save(s => s.WeatherRefreshRequest++);
+            Check(weather.CurrentWeather?.CityName == "Auto City", "Auto refresh replaces an already auto-marked cached city");
+            Save(s => s.UseSystemAccent = true);
+            Check(((SolidColorBrush)app.Resources["AccentColorBrush"]).Color == Get<ThemeService>("_themeService").AccentColor, "System accent restores the Windows color");
+            Save(s => s.EnableWeatherAndClock = false);
+            Check(!Visible("CompactClockView"), "Disabling idle clock clears it immediately");
+            Expand(IslandCategory.IdleClockWeather);
+            Check(!Get<bool>("_isExpanded"), "Disabled weather cannot be opened");
+
+            var tracker = Get<AppStateTracker>("_appStateTracker");
+            double scale = VisualTreeHelper.GetDpi(window).DpiScaleY;
+            typeof(AppStateTracker).GetProperty("CurrentState")!.SetValue(tracker, ForegroundAppState.FullScreen);
+            Save(s => { s.HideInMaximizedOrFullScreen = true; s.RevealOnWebcamHover = false; });
+            Check(!Visible("IslandContainer"), "Fullscreen hides the notch when enabled");
+            Save(s => s.HideInMaximizedOrFullScreen = false);
+            Check(Visible("IslandContainer"), "Hide toggle off keeps the notch visible over fullscreen");
+            Call("OnForegroundAppStateChanged", ForegroundAppState.FullScreen);
+            Check(Visible("IslandContainer"), "Later fullscreen events still respect the hide toggle");
+            Save(s => { s.HideInMaximizedOrFullScreen = true; s.RevealOnWebcamHover = true; s.WebcamHoverHeight = 30; });
+            Check((bool)Call("IsInWebcamHoverZone", new Point(window.Width/2,25/scale))!, "Webcam hover zone uses the configured height");
+            Save(s => s.WebcamHoverHeight = 12);
+            Check(!(bool)Call("IsInWebcamHoverZone", new Point(window.Width/2,25/scale))!, "Smaller hover height excludes the same point");
+            Save(s => s.RevealOnWebcamHover = false);
+            Check(!(bool)Call("IsInWebcamHoverZone", new Point(window.Width/2,5))!, "Reveal toggle disables the activation zone");
+            Save(s => { s.RevealOnWebcamHover = true; s.WebcamHoverHeight = 12; s.IsNotchAttachedMode = false; });
+            Get<DispatcherTimer>("_webcamHoverTimer").Stop();
+            Layout();
+            Set("_isHoverRevealed",false);
+            Point nearWebcam = new Point(window.Width / 2, -8 + 5 / scale);
+            Check((bool)Call("IsInWebcamHoverZone",nearWebcam)!, "Floating pill hover zone still starts at the physical top edge");
+            Check(!(bool)Call("IsInWebcamHoverZone",new Point(window.Width/2,-8+13/scale))!, "Hover zone height is measured in physical pixels at the current DPI");
+            Call("HideDockImmediate");
+            Call("EvaluateWebcamHoverPoint",nearWebcam);
+            Call("EvaluateWebcamHoverPoint",nearWebcam);
+            Check(Visible("IslandContainer") && Get<bool>("_isHoverRevealed"), "Hover actually reveals a hidden floating notch over fullscreen");
+            Call("EvaluateWebcamHoverPoint",new Point(0,150));
+            Set("_obscuredHoverLeaveSinceUtc",DateTime.UtcNow.AddSeconds(-1));
+            Call("EvaluateWebcamHoverPoint",new Point(0,150));
+            Layout();
+            Check(!Visible("IslandContainer") && !Get<bool>("_isHoverRevealed"), "Leaving the webcam and dock hides the notch after its grace period");
+            Call("EvaluateWebcamHoverPoint",nearWebcam);
+            Call("EvaluateWebcamHoverPoint",nearWebcam);
+            Save(s => s.RevealOnWebcamHover = false);
+            Check(!Visible("IslandContainer"), "Switching reveal off hides a currently revealed notch immediately");
+            typeof(AppStateTracker).GetProperty("CurrentState")!.SetValue(tracker, ForegroundAppState.Normal);
+            Save(s => { s.HideInMaximizedOrFullScreen = false; s.IsNotchAttachedMode = true; });
+
+            var media = Get<MediaManager>("_mediaManager");
+            media.SimulateTrack("Test", "Track", sourceApp:"Browser");
+            Check(!Visible("CompactMediaView"), "Disabled media ignores new tracks");
+            Save(s => s.EnableMediaAndLyrics = true);
+            Check(Visible("CompactMediaView"), "Enabling media restores an already active track");
+            double oldWidth = Get<FrameworkElement>("IslandContainer").Width;
+            Save(s => s.CompactWidth += 5);
+            Check(Get<FrameworkElement>("IslandContainer").Width == oldWidth + 5, "Width setting affects active media too");
+            Save(s => s.AutoExpandOnHover = false);
+            Call("OnIslandMouseEnter", window, null);
+            Check(!Get<bool>("_isExpanded"), "Hover off prevents automatic expansion");
+            Save(s => s.AutoExpandOnHover = true);
+            Call("OnIslandMouseEnter", window, null);
+            Check(Get<bool>("_isExpanded"), "Hover on expands the active media card");
+            Save(s => s.AutoExpandOnHover = false);
+            Check(!Get<bool>("_isExpanded"), "Turning hover off closes a hover-opened card");
+            Expand(IslandCategory.MediaPlayback);
+            Save(s => s.EnableMediaAndLyrics = false);
+            Check(!Get<bool>("_isExpanded") && !Visible("CompactMediaView"), "Disabling media closes expanded and compact content");
+
+            Get<FocusTimerService>("_focusService").Start(5);
+            Save(s => s.EnableTimersAndAlarms = true);
+            Check(Visible("CompactLiveTimerView"), "Timers enable restores the active timer");
+            Save(s => s.EnableTimersAndAlarms = false);
+            Check(!Visible("CompactLiveTimerView"), "Timers disable clears the timer without cancelling it");
+            Check(Get<FocusTimerService>("_focusService").IsRunning, "Module toggles preserve the underlying running task");
+
+            var voice = Get<VoiceRecordingService>("_voiceRecordingService");
+            typeof(VoiceRecordingService).GetField("_isSimulated", Flags)!.SetValue(voice, true);
+            Save(s => s.EnableRecordingIndicators = true);
+            Check(Visible("CompactVoiceRecordingView"), "Recording enable restores ongoing voice capture");
+            Save(s => s.EnableRecordingIndicators = false);
+            Check(!Visible("CompactVoiceRecordingView"), "Recording disable clears its indicator");
+            typeof(VoiceRecordingService).GetField("_isSimulated", Flags)!.SetValue(voice, false);
+            var screen = Get<ScreenRecordingService>("_screenRecordingService");
+            typeof(ScreenRecordingService).GetField("_manualTestActive", Flags)!.SetValue(screen, true);
+            Save(s => s.EnableRecordingIndicators = true);
+            Check(Visible("CompactScreenRecordingView"), "Recording enable restores ongoing screen capture");
+            Save(s => s.EnableRecordingIndicators = false);
+            typeof(ScreenRecordingService).GetField("_manualTestActive", Flags)!.SetValue(screen, false);
+
+            var privacy = Get<PrivacyIndicatorService>("_privacyService");
+            typeof(PrivacyIndicatorService).GetProperty("IsCameraInUse")!.SetValue(privacy, true);
+            Save(s => s.EnablePrivacyDots = true);
+            Check(Visible("CameraPrivacyDot") && Visible("PrivacyIndicatorPanel"), "Privacy dots restore an already active camera");
+            Save(s => s.EnablePrivacyDots = false);
+            Check(!Visible("CameraPrivacyDot") && !Visible("PrivacyIndicatorPanel"), "Privacy toggle clears all dots");
+
+            Save(s => s.EnableBatteryAndPower = true);
+            Call("ShowBatteryAlert", BatteryAlertType.Charging);
+            Check(Visible("CompactChargingView"), "Battery alerts appear when enabled");
+            Save(s => s.EnableBatteryAndPower = false);
+            Check(!Visible("CompactChargingView") && !Visible("CompactChargingPill"), "Battery disable clears the alert and persistent pill");
+            Save(s => s.EnableBluetooth = true);
+            Get<BluetoothWatcherService>("_bluetoothService").SimulateConnection("Test headphones",85);
+            Check(Visible("CompactBluetoothView"), "Bluetooth shows connection alerts");
+            Save(s => s.EnableBluetooth = false);
+            Check(!Visible("CompactBluetoothView"), "Bluetooth disable clears an active alert");
+
+            Call("OnWifiActivityStateChanged", new WifiActivityState(true,false,"Test Wi-Fi",null,0));
+            Save(s => s.EnableWifi = true);
+            Check(Visible("CompactWifiView"), "Wi-Fi enable restores the connected network");
+            Save(s => s.EnableWeatherAndClock = true);
+            Check(Visible("CompactClockView") && Visible("ClockWifiStatusGlyph") && !Visible("CompactWifiView"),
+                "A persistent network connection leaves the idle clock and its Wi-Fi indicator visible together");
+            Save(s => s.EnableWeatherAndClock = false);
+            Check(Visible("CompactWifiView"), "With the clock disabled, Wi-Fi retains its own compact view");
+            Save(s => s.EnableWifi = false);
+            Check(!Visible("CompactWifiView") && !Visible("MediaWifiStatusGlyph"), "Wi-Fi disable clears all network indicators");
+
+            Save(s => s.EnableNotifications = true);
+            Call("OnNotificationReceived", new IslandNotification { AppName="Test",Title="Notice",Message="Message" });
+            Check(Get<bool>("_isNotificationAlertActive"), "Notifications appear when enabled");
+            Save(s => s.EnableNotifications = false);
+            Check(!Get<bool>("_isExpanded") && !Get<bool>("_isNotificationAlertActive"), "Notifications disable closes the active banner");
+            window.ShowIncomingCall(new IslandNotification { AppName="Test",Title="Call" });
+            Check(!Get<bool>("_isIncomingCallActive"), "Disabled calls cannot bypass the notification setting");
+            Save(s => s.EnableNotifications = true);
+            window.ShowIncomingCall(new IslandNotification { AppName="Test",Title="Call" });
+            Save(s => s.EnableNotifications = false);
+            Check(!Get<bool>("_isIncomingCallActive") && !Get<bool>("_isExpanded"), "Disabling notifications clears an incoming call");
+
+            Save(s => s.EnableDragDropClipboard = true);
+            Check(Get<UIElement>("IslandContainer").AllowDrop, "Clipboard shelf enables drop handling");
+            Call("OnClipboardTextChanged", "sample text");
+            Check(Visible("CompactClipboardFeedback"), "Copying text shows compact clipboard feedback");
+            Set("_isDragActive",true);
+            Save(s => s.EnableDragDropClipboard = false);
+            Check(!Get<UIElement>("IslandContainer").AllowDrop && !Get<bool>("_isDragActive"), "Clipboard disable cancels an active shelf and rejects drops");
+            Check(!Visible("CompactClipboardFeedback"), "Disabling clipboard removes its copy feedback");
+            Save(s => s.LaunchOnStartup = true);
+            Check(AutoStartService.Enabled, "Startup on reaches registration service");
+            Save(s => s.LaunchOnStartup = false);
+            Check(!AutoStartService.Enabled, "Startup off reaches unregister service");
+
+            Save(s => { s.EnableNotifications = true; s.CompactWidth = 140; s.CompactHeight = 30; });
+            Get<DispatcherTimer>("_autoCollapseTimer").Start();
+            Notify("Ready");
+            var surface = Get<FrameworkElement>("IslandContainer");
+            double shortWidth = surface.Width, shortHeight = surface.Height;
+            Check(Get<bool>("_isExpanded") && shortWidth > 140 && shortHeight > 30,
+                "Incoming notification expands from the smallest customizer dimensions without hover");
+            Notify(string.Join("\n", Enumerable.Range(1,8).Select(i => $"Notification detail {i}: the whole line should remain readable.")));
+            Console.WriteLine($"Notification resize: short {shortWidth}x{shortHeight}, multiline {surface.Width}x{surface.Height}");
+            Capture("notification-multiline");
+            Check(surface.Width > shortWidth && surface.Height > shortHeight,
+                "Longer notification grows in width and height while already expanded");
+            var scroller = Get<System.Windows.Controls.ScrollViewer>("NotificationContentScroller");
+            Check(scroller.ScrollableHeight < 1 && Get<FrameworkElement>("NotificationSubtext").ActualHeight > 36,
+                "Normal multiline notifications render completely beyond the former two-line cap");
+            var card = Get<FrameworkElement>("ViewAppNotification");
+            Point cardPosition = card.TranslatePoint(new Point(0,0), surface);
+            Check(cardPosition.X >= 32 && surface.ActualWidth - cardPosition.X - card.ActualWidth >= 31 &&
+                cardPosition.Y >= 16 && card.ActualHeight + 32 <= surface.ActualHeight + 1,
+                "Rendered notification including padding fits inside the animated notch");
+            double fittedWidth = surface.Width, fittedHeight = surface.Height;
+            Layout();
+            Check(surface.Width == fittedWidth && surface.Height == fittedHeight,
+                "Animation completion preserves the fitted size across rendered layout frames");
+            Notify(string.Join("\n", Enumerable.Repeat("An unusually long notification body that remains scrollable.",90)));
+            Check(surface.Height <= 440 && scroller.ScrollableHeight > 0,
+                "Very long notifications stay screen bounded and expose all content through scrolling");
+            Check(window.Height >= surface.Height + 28,
+                "Transparent host grows with tall notifications instead of clipping at 260px");
+            Notify("Updated");
+            Check(surface.Height == shortHeight && surface.Width == shortWidth,
+                "An updated shorter notification shrinks the notch again");
+            Notify("Message body",string.Join(" ",Enumerable.Repeat("Long sender name",12)));
+            Check(Get<FrameworkElement>("NotificationTitleText").ActualHeight > 25 && surface.Height > shortHeight,
+                "Long notification titles wrap and contribute to the notch height");
+            Save(s => s.EnableNotifications = false);
+            Layout();
+            Check(surface.Width == 140 && surface.Height == 30,
+                "Dismissed notification returns to the configured compact dimensions");
+
+            Save(s => s.EnableNotifications = true);
+            window.ShowIncomingCall(new IslandNotification { AppName="Test",Title=string.Join(" ",Enumerable.Repeat("Long caller",12)) });
+            Layout();
+            Check(surface.Height >= Get<FrameworkElement>("ViewIncomingCall").ActualHeight + 24 - 1,
+                "Incoming call popup fits its caller information and buttons");
+            window.DismissIncomingCall();
+            Save(s => s.EnableNotifications = false);
+            Save(s => s.EnableBluetooth = true);
+            Get<BluetoothWatcherService>("_bluetoothService").SimulateConnection("Long headphones device name that needs extra room",85);
+            Layout();
+            Check(surface.Width >= Get<FrameworkElement>("CompactBluetoothView").DesiredSize.Width + 24,
+                "Compact Bluetooth popup fits its measured text at the minimum width setting");
+            Save(s => s.EnableBluetooth = false);
+            Console.WriteLine($"{checks} notch settings checks passed (isolated settings, startup stub and deterministic weather HTTP).");
+            service.Dispose();
+            return 0;
+        }
+        catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+}
+}

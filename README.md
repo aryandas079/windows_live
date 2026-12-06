@@ -24,7 +24,7 @@ The app is built with WPF and .NET 10 for Windows. It uses Windows media control
 | Native Windows interop | Win32 P/Invoke and COM | Window positioning and hit testing, topmost behavior, Core Audio endpoint volume, and selected system signals. |
 | Brightness | `System.Management` 9.0.2 and WMI | Read and change monitor brightness where supported by the display and driver. |
 | Clock timers | Windows UI Automation and Windows Clock app settings | Read active timer state and remaining time. |
-| Startup | Current-user registry, Startup folder, Task Scheduler | Launch Windows Live when the user signs in. |
+| Startup | Current-user registry | Launch the notch at sign-in; clean up older duplicate shortcuts and tasks. |
 | License | Apache License 2.0 | See [`LICENSE`](LICENSE). |
 
 The project targets `net10.0-windows10.0.22621.0` and uses the .NET SDK's default C# language version. It does not explicitly pin a C# version in the project file. Windows API features can depend on the Windows build, driver, hardware, permissions, and the source app exposing the relevant information.
@@ -88,6 +88,20 @@ uninstall.bat            Remove the installed build and startup entries
 ```
 
 ## Configuration and permissions
+
+The WinUI customizer and WPF notch share `%USERPROFILE%\.windowslive\settings.json` and compile the same settings model. Changes to appearance, behavior, and module switches apply to the running notch without restarting it. Weather location and unit changes made in the notch also return to the customizer; the customizer checks for those changes every two seconds while no text field is being edited. Weather refreshes still depend on connectivity and the location service.
+
+Run `powershell -File .\Scripts\Test-SettingsSync.ps1` to check shared-setting round trips, rapid saves, atomic replacement, malformed-file recovery, and watcher disposal. The checks use an isolated temporary directory and leave user settings untouched.
+
+Run `powershell -File .\Scripts\Test-NotchSettings.ps1` to exercise the production notch window and XAML through saved settings: geometry, accent, fullscreen behavior, hover expansion, every module switch, and weather location/units/refresh. This host isolates user settings, replaces startup registration and weather HTTP, and disables background system watchers. Hardware detection and weather connectivity still require a live check.
+
+Sliders, switches, and notch style apply immediately. Custom color text applies with **Apply**, and city text applies with **Save & Sync**; changing other controls leaves unfinished text unapplied. Compact width adjusts active activity layouts as well as the idle notch. Disabling a module removes its visible cards and indicators while preserving underlying tasks such as a running timer or recording.
+
+Notification and call cards measure their content before resizing. Multi-line messages expand the notch vertically; oversized notifications scroll within the available screen area. `Test-NotchSettings.ps1 -PopupOnly` checks rendered popup geometry, resize completion, long messages/titles, updates, and compact restoration, and saves a preview under `scratch/notch-settings/`.
+
+The General page controls the installed overlay by its executable path. Start and Restart wait for its window-ready signal; Stop waits for exit. Startup registration applies even while the overlay is stopped. The customizer's package shares only the Windows startup registry locations and legacy Startup folder with the unpackaged notch, using [Windows flexible virtualization](https://learn.microsoft.com/en-us/windows/msix/desktop/flexible-virtualization). Webcam hover height uses physical screen pixels at the display's current DPI.
+
+Run `powershell -File .\Scripts\Test-OverlayControls.ps1` for isolated process-control checks, including delayed readiness, repeated and concurrent commands, restart, startup failure, and preservation of an unrelated executable with the same process name. It leaves the installed overlay untouched.
 
 Windows may ask for access to notifications or other system information the first time a related feature is used. Grant only the access you want Windows Live to use. The app writes its diagnostic log beside the running executable as `app_debug.log`; the log may include detected application names and activity transitions, so review it before sharing.
 

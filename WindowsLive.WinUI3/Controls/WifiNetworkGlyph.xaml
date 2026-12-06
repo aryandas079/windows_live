@@ -1,0 +1,19 @@
+<UserControl x:Class="WindowsLive.Controls.WifiNetworkGlyph"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Width="17"
+             Height="17">
+    <Grid>
+        <Image x:Name="WifiIcon"
+               Source="ms-appx:///Resources/wifi_icon.png"
+               Width="16" Height="14"
+               HorizontalAlignment="Center"
+               VerticalAlignment="Center" />
+        <Image x:Name="HotspotIcon"
+               Source="ms-appx:///Resources/hotspot_icon_blue.png"
+               Width="16" Height="14"
+               HorizontalAlignment="Center"
+               VerticalAlignment="Center"
+               Visibility="Collapsed" />
+    </Grid>
+</UserControl>

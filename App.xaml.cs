@@ -8,6 +8,8 @@ namespace WindowsLive;
 public partial class App : Application
 {
     private static Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _readySignal;
+    private EventWaitHandle? _visibleSignal;
     private static readonly string LogFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app_debug.log");
 
     private static readonly object _logLock = new();
@@ -99,9 +101,18 @@ public partial class App : Application
             win.Show();
             Services.WindowHelper.MakeToolWindow(win);
             Log("win.Show() completed successfully in zero time!");
+            _visibleSignal = new EventWaitHandle(win.IslandContainer.IsVisible, EventResetMode.ManualReset,
+                Models.OverlayProcessController.VisibleEventName(Environment.ProcessId));
+            win.IslandContainer.IsVisibleChanged += (_, args) =>
+            {
+                if ((bool)args.NewValue) _visibleSignal.Set();
+                else _visibleSignal.Reset();
+            };
+            _readySignal = new EventWaitHandle(true, EventResetMode.ManualReset,
+                Models.OverlayProcessController.ReadyEventName(Environment.ProcessId));
 
-            // Run autostart registration asynchronously in background so it never blocks UI launch
-            System.Threading.Tasks.Task.Run(() => Services.AutoStartService.EnsureAutoStartRegistered());
+            // MainWindow applies the shared LaunchOnStartup setting. Registering
+            // unconditionally here would turn startup back on after it was disabled.
 
             SessionEnding += (s, args) =>
             {
@@ -119,6 +130,8 @@ public partial class App : Application
     {
         try
         {
+            _readySignal?.Dispose();
+            _visibleSignal?.Dispose();
             _singleInstanceMutex?.ReleaseMutex();
             _singleInstanceMutex?.Dispose();
         }

@@ -1,158 +1,98 @@
 using System;
-using System.IO;
 using System.Diagnostics;
+using System.IO;
 using Microsoft.Win32;
 
 namespace WindowsLive.Services;
 
-/// <summary>
-/// Ensures WindowsLive automatically launches on system boot / restart / login
-/// and stays registered across restarts and shutdowns via redundant mechanisms:
-/// 1. HKCU\Software\Microsoft\Windows\CurrentVersion\Run
-/// 2. Windows Startup Folder (.lnk)
-/// 3. Windows Task Scheduler Logon Task (Highest priority, runs on every user logon without delay)
-/// 4. StartupApproved registration (clears disabled flags)
-/// </summary>
+/// <summary>Registers the notch itself for the current user's next sign-in.</summary>
 public static class AutoStartService
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string StartupApprovedRunPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    private const string StartupApprovedFolderPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
-    private const string AppName = "WindowsLive";
-    private const string TaskName = "WindowsLive_AutoStart";
+    private const string ApprovedPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    public static Action<string>? Log { get; set; }
+    public static string? LastError { get; private set; }
 
-    public static void EnsureAutoStartRegistered()
+    public static bool EnsureAutoStartRegistered(string? executablePath = null)
     {
         try
         {
-            // Determine executable path.
-            string candidateExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowsLive.exe");
-            string exePath;
-            if (File.Exists(candidateExe))
+            string exe = Path.GetFullPath(executablePath ?? Path.Combine(AppContext.BaseDirectory, "WindowsLive.exe"));
+            if (!File.Exists(exe)) throw new FileNotFoundException("The notch executable was not found.", exe);
+            using (var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, true))
             {
-                exePath = candidateExe;
+                key.SetValue("WindowsLive", $"\"{exe}\"", RegistryValueKind.String);
+                key.DeleteValue("WindowsLiveDynamicIsland", false);
             }
-            else
+            using (var key = Registry.CurrentUser.CreateSubKey(ApprovedPath, true))
             {
-                exePath = Environment.ProcessPath ?? (Process.GetCurrentProcess().MainModule?.FileName ?? candidateExe);
+                key.SetValue("WindowsLive", new byte[] { 2,0,0,0,0,0,0,0,0,0,0,0 }, RegistryValueKind.Binary);
+                key.DeleteValue("WindowsLiveDynamicIsland", false);
             }
+            RemoveLegacyShortcuts();
+            RemoveLegacyTasks();
+            if (!IsRegistered(exe)) throw new IOException("Windows did not retain the startup registration.");
+            LastError = null;
+            Log?.Invoke($"AutoStartService: enabled startup for {exe}");
+            return true;
+        }
+        catch (Exception ex) { LastError = ex.Message; Log?.Invoke($"AutoStartService: {ex.Message}"); return false; }
+    }
 
-            if (!File.Exists(exePath)) return;
-
-            string quotedPath = $"\"{exePath}\"";
-
-            // 1. Register in HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+    public static bool DisableAutoStart()
+    {
+        try
+        {
             using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
             {
-                if (key != null)
-                {
-                    var existingVal = key.GetValue(AppName) as string;
-                    if (existingVal != quotedPath)
-                    {
-                        key.SetValue(AppName, quotedPath);
-                        App.Log($"AutoStartService: Registered in HKCU Run: {quotedPath}");
-                    }
-
-                    // Clean up any old duplicate name
-                    if (key.GetValue("WindowsLiveDynamicIsland") != null)
-                    {
-                        try { key.DeleteValue("WindowsLiveDynamicIsland", false); } catch { }
-                    }
-                }
+                key?.DeleteValue("WindowsLive", false);
+                key?.DeleteValue("WindowsLiveDynamicIsland", false);
             }
-
-            // 2. Disable Windows' artificial 5-10 second Explorer startup delay!
-            // Setting StartupDelayInMSec = 0 forces Windows to launch startup apps IMMEDIATELY at boot/logon.
-            EnsureInstantStartupDelay();
-
-            // 3. Ensure StartupApproved entries are enabled (02 00 00 00 = enabled)
-            EnsureStartupApproved(AppName, "WindowsLive.lnk");
-
-            // 4. Register Windows Startup Folder Shortcut (.lnk)
-            EnsureStartupShortcut(exePath);
+            using (var key = Registry.CurrentUser.OpenSubKey(ApprovedPath, true))
+            {
+                key?.DeleteValue("WindowsLive", false);
+                key?.DeleteValue("WindowsLiveDynamicIsland", false);
+            }
+            RemoveLegacyShortcuts();
+            RemoveLegacyTasks();
+            LastError = null;
+            Log?.Invoke("AutoStartService: disabled startup");
+            return true;
         }
-        catch (Exception ex)
-        {
-            App.Log($"AutoStartService error: {ex.Message}");
-        }
+        catch (Exception ex) { LastError = ex.Message; Log?.Invoke($"AutoStartService: {ex.Message}"); return false; }
     }
 
-    private static void EnsureInstantStartupDelay()
+    public static bool IsRegistered(string executablePath)
     {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", true);
-            if (key != null)
-            {
-                key.SetValue("StartupDelayInMSec", 0, RegistryValueKind.DWord);
-                App.Log("AutoStartService: Configured StartupDelayInMSec = 0 for zero-delay instant boot startup");
-            }
-        }
-        catch (Exception ex)
-        {
-            App.Log($"AutoStartService EnsureInstantStartupDelay error: {ex.Message}");
-        }
+        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
+        return string.Equals(key?.GetValue("WindowsLive") as string,
+            $"\"{Path.GetFullPath(executablePath)}\"", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void EnsureStartupApproved(string runName, string shortcutName)
+    private static void RemoveLegacyShortcuts()
     {
-        byte[] enabledBytes = new byte[] { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-        try
+        string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        foreach (string name in new[] { "WindowsLive.lnk", "WindowsLiveDynamicIsland.lnk" })
         {
-            using var key = Registry.CurrentUser.OpenSubKey(StartupApprovedRunPath, true);
-            if (key != null)
-            {
-                key.SetValue(runName, enabledBytes, RegistryValueKind.Binary);
-                try { key.DeleteValue("WindowsLiveDynamicIsland", false); } catch { }
-            }
+            string path = Path.Combine(startup, name);
+            if (File.Exists(path)) File.Delete(path);
         }
-        catch { }
-
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(StartupApprovedFolderPath, true);
-            if (key != null)
-            {
-                key.SetValue(shortcutName, enabledBytes, RegistryValueKind.Binary);
-                try { key.DeleteValue("WindowsLiveDynamicIsland.lnk", false); } catch { }
-            }
-        }
-        catch { }
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder", true);
+        key?.DeleteValue("WindowsLive.lnk", false);
+        key?.DeleteValue("WindowsLiveDynamicIsland.lnk", false);
     }
 
-    private static void EnsureStartupShortcut(string exePath)
+    private static void RemoveLegacyTasks()
     {
-        try
+        foreach (string name in new[] { "WindowsLive_AutoStart", "WindowsLiveDynamicIsland" })
         {
-            string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            if (!Directory.Exists(startupFolder)) return;
-
-            string shortcutPath = Path.Combine(startupFolder, "WindowsLive.lnk");
-
-            Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
-            if (shellType == null) return;
-
-            dynamic? shell = Activator.CreateInstance(shellType);
-            if (shell == null) return;
-
-            dynamic shortcut = shell.CreateShortcut(shortcutPath);
-            shortcut.TargetPath = exePath;
-            shortcut.WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppDomain.CurrentDomain.BaseDirectory;
-            shortcut.Description = "Windows Dynamic Island Dock";
-            shortcut.Save();
-            App.Log($"AutoStartService: Verified Startup shortcut at '{shortcutPath}'");
-
-            // Clean up old shortcut name if present
-            string oldShortcut = Path.Combine(startupFolder, "WindowsLiveDynamicIsland.lnk");
-            if (File.Exists(oldShortcut))
-            {
-                try { File.Delete(oldShortcut); } catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            App.Log($"AutoStartService EnsureStartupShortcut error: {ex.Message}");
+            var start = new ProcessStartInfo("schtasks.exe") { UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true };
+            start.ArgumentList.Add("/Delete"); start.ArgumentList.Add("/TN");
+            start.ArgumentList.Add(name); start.ArgumentList.Add("/F");
+            using var process = Process.Start(start);
+            if (process != null && !process.WaitForExit(1500))
+                throw new TimeoutException("Windows did not finish removing the old startup task.");
         }
     }
 }
